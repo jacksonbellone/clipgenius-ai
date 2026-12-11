@@ -6,11 +6,11 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, faces, highlights, media, store, transcribe
+from . import alignment, config, faces, highlights, media, segments, store, transcribe
 from .jobs import JobContext, JobError
 
 STAGES = ["Reading video", "Extracting audio", "Analyzing audio", "Transcribing speech",
-          "Finding highlights", "Tracking faces", "Creating thumbnails", "Creating preview copy"]
+          "Aligning words", "Detecting speakers", "Finding highlights", "Tracking faces", "Creating thumbnails", "Creating preview copy"]
 
 
 def _set_stage(ctx: JobContext, pid: str, stage: str, frac: float | None = None, msg: str | None = None):
@@ -38,6 +38,8 @@ def new_clip(c: dict, settings: dict, tracking: bool) -> dict:
         "captions": True,
         "caption_template": settings["caption_template"],
         "caption_position": settings.get("caption_position", "lower"),
+        "caption_style": {},
+        "cut_style": settings.get("cut_style", "jump"),
         "remove_silence": bool(settings["remove_silence"]),
         "crop_mode": "face" if tracking else "center",
         "manual_x": 0.5,
@@ -147,11 +149,21 @@ def _analyze(ctx, pid, project, settings, pdir) -> dict:
         ctx.log(f"Found {len(silences)} silent stretches")
         # 4. speech
         _set_stage(ctx, pid, "Transcribing speech", S(0.13))
-        tr = transcribe.transcribe(ctx, wav, pdir, silences, settings, progress_range=(S(0.13), S(0.75)))
+        tr = transcribe.transcribe(ctx, wav, pdir, silences, settings, progress_range=(S(0.13), S(0.70)))
+        _set_stage(ctx, pid, "Aligning words", S(0.70))
+        tr = refine_transcript(tr, env, settings)
         words = tr["words"]
         language = tr["language"]
         store.save_transcript(pid, tr)
         ctx.log(f"Transcribed {len(words)} words (language: {language}, model: {tr['model']})")
+        # speaker changes (voice fingerprint); stored for highlight selection and the timeline
+        _set_stage(ctx, pid, "Detecting speakers", S(0.72))
+        feats, voiced = segments.voice_features(wav, ctx)
+        speakers = segments.speaker_changes(feats, voiced)
+        analysis = store.load_analysis(pid)
+        analysis["speakers"] = speakers
+        config.atomic_write_json(store.analysis_path(pid), analysis)
+        ctx.log(f"Detected {len(speakers)} likely speaker changes")
     else:
         ctx.log("This video has no audio track: captions and speech-based highlights are unavailable.")
         config.atomic_write_json(store.analysis_path(pid), {"duration": duration, "silences": [], "waveform": []})
@@ -176,9 +188,25 @@ def _analyze(ctx, pid, project, settings, pdir) -> dict:
     return {"clips": len(clips), "words": len(words)}
 
 
+def refine_transcript(tr: dict, env: np.ndarray, settings: dict) -> dict:
+    """Snap word timings to real voice onsets (keeps captions in sync)."""
+    tr = dict(tr)
+    tr["words"] = alignment.align_words(tr.get("words", []), env, float(settings["silence_threshold_db"]),
+                                        bias=0.1 if tr.get("dtw") else 0.0)
+    tr["aligned"] = True
+    return tr
+
+
 def _find(project, words, env, silences, duration, gen, settings, ctx, S=lambda f: f) -> list[dict]:
+    analysis = store.load_analysis(project["id"])
+    sentences = highlights.build_sentences(words, max_sentence=min(15.0, gen["max_len"]))
+    topics = segments.topic_boundaries(sentences)
+    markers = {"speakers": analysis.get("speakers", []), "topics": topics}
+    if analysis:
+        analysis["topics"] = [{"t": t["t"], "depth": t["depth"]} for t in topics]
+        config.atomic_write_json(store.analysis_path(project["id"]), analysis)
     cands = highlights.find_highlights(words, env, silences, duration, gen["num_clips"], gen["min_len"],
-                                       gen["max_len"])
+                                       gen["max_len"], markers)
     if not cands:
         raise JobError("No clips could be found. The video may be shorter than the minimum clip length.")
     ctx.log(f"Selected {len(cands)} highlight clips")
@@ -240,3 +268,45 @@ def retrack(ctx: JobContext, pid: str, cid: str) -> dict:
                 c["crop_mode"] = "center"
     store.save_project(fresh)
     return {"faces_found": clip["faces_found"]}
+
+
+def retranscribe(ctx: JobContext, pid: str, model: str | None = None, language: str | None = None) -> dict:
+    """Regenerate captions: transcribe the whole video again (optionally with another model or
+    language), re-align the words, and refresh every clip's text. Clip ranges and edits are kept."""
+    project = store.get_project(pid)
+    if project is None:
+        raise JobError("Project not found")
+    src = project["source"]
+    if not src.get("has_audio", True):
+        raise JobError("This video has no audio track, so there is nothing to transcribe.")
+    if not Path(src["path"]).exists():
+        raise JobError(f"The original video is missing: {src['path']}")
+    settings = dict(config.load_settings())
+    if model:
+        if model not in config.WHISPER_MODELS:
+            raise JobError("Unknown speech model")
+        settings["whisper_model"] = model
+    if language:
+        settings["language"] = language
+    pdir = store.project_dir(pid)
+    wav = pdir / "audio.wav"
+    try:
+        ctx.progress(0.01, "Extracting audio")
+        media.extract_audio(ctx, src["path"], wav, src["duration"], lambda f: ctx.progress(0.01 + 0.09 * f))
+        ep = envelope_path(pid)
+        env = np.load(ep) if ep.exists() else media.loudness_envelope(wav, ctx)
+        silences = store.load_analysis(pid).get("silences", [])
+        tr = transcribe.transcribe(ctx, wav, pdir, silences, settings, progress_range=(0.10, 0.92))
+        ctx.progress(0.93, "Aligning words")
+        tr = refine_transcript(tr, env, settings)
+    finally:
+        wav.unlink(missing_ok=True)
+    store.save_transcript(pid, tr)
+    words = tr["words"]
+    fresh = store.get_project(pid)
+    for c in fresh["clips"]:
+        c["text"] = " ".join(w["w"] for w in words if c["start"] <= w["s"] < c["end"] and not w.get("event"))
+    fresh["language"] = tr["language"]
+    store.save_project(fresh)
+    ctx.progress(1.0, "Done", f"Captions regenerated: {len(words)} words ({tr['model']}, {tr['language']})")
+    return {"words": len(words), "model": tr["model"], "language": tr["language"]}

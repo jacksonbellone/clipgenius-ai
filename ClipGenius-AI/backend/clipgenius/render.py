@@ -5,8 +5,10 @@ Pipeline for one clip:
   -> constant 30 fps
   -> drop silent stretches (select/aselect on frame-aligned segments)
   -> crop (face-tracked / centred / manual) or fit with blurred background
-  -> scale to 1080x1920 or 1920x1080
+  -> scale to 1080x1920, 1080x1080 or 1920x1080
+  -> optional punch-in zoom on alternate segments (hides jump cuts)
   -> overlay animated captions
+  -> 12 ms fades at every audio cut (no clicks), loudness normalised to -16 LUFS
   -> mix optional background music (ducked under speech)
   -> H.264 (VideoToolbox hardware encoder, or libx264) + AAC MP4
 The output is written to a temporary name and renamed only on success, so a
@@ -28,13 +30,21 @@ from .media import ffmpeg_bin, run_ffmpeg
 
 FPS = 30
 PAD = 0.12  # seconds of silence kept either side of a cut so speech isn't clipped
+WORD_GUARD = 0.06  # a cut never comes closer than this to a spoken word
+DECLICK = 0.012  # audio fade length at each cut point
+RESOLUTIONS = {"1080x1920": "vertical", "1080x1080": "square", "1920x1080": "landscape"}
+ZOOM = 1.08
 
 
 # ------------------------------------------------------------- silence cuts
 
 def keep_segments(clip_start: float, clip_end: float, silences: list[list[float]],
-                  min_silence: float, enabled: bool) -> list[tuple[float, float]]:
-    """Segments (relative to clip start) to keep, aligned to the frame grid."""
+                  min_silence: float, enabled: bool, words: list[dict] | None = None) -> list[tuple[float, float]]:
+    """Segments (relative to clip start) to keep, aligned to the frame grid.
+
+    If `words` (absolute times) are given, no cut is allowed to touch a word, so
+    quiet word endings ("...so") and soft starts are never clipped.
+    """
     dur = clip_end - clip_start
     if not enabled:
         return [(0.0, _snap(dur))]
@@ -45,6 +55,15 @@ def keep_segments(clip_start: float, clip_end: float, silences: list[list[float]
             continue
         ca = a + PAD if a > 0.01 else 0.0  # leading silence at clip start can go completely
         cb = b - PAD if b < dur - 0.01 else dur
+        if words:
+            for w in words:
+                ws, we = w["s"] - clip_start, w["e"] - clip_start
+                if we <= ca - WORD_GUARD or ws >= cb + WORD_GUARD:
+                    continue
+                if ws - WORD_GUARD <= ca:          # word overlaps the start of the cut
+                    ca = max(ca, we + WORD_GUARD)
+                else:                               # word inside / at the end of the cut
+                    cb = min(cb, ws - WORD_GUARD)
         if cb - ca >= 0.25:
             cuts.append((ca, cb))
     keep = []
@@ -103,6 +122,28 @@ def _select_expr(keep: list[tuple[float, float]]) -> str:
     return "+".join(f"between(t,{a - 0.001:.4f},{b - 0.002:.4f})" for a, b in keep)
 
 
+def _declick_expr(keep: list[tuple[float, float]], dur: float) -> str | None:
+    """Per-sample gain (source timeline) that fades out/in for DECLICK seconds around every cut."""
+    terms = []
+    for i, (a, b) in enumerate(keep):
+        if a > 0.001:  # fade in after a cut
+            terms.append(f"if(between(t,{a:.4f},{a + DECLICK:.4f}),(t-{a:.4f})/{DECLICK},1)")
+        if b < dur - 0.001:  # fade out before a cut
+            terms.append(f"if(between(t,{b - DECLICK:.4f},{b:.4f}),({b:.4f}-t)/{DECLICK},1)")
+    return "*".join(terms) if terms else None
+
+
+def zoom_windows(keep: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Output-timeline windows (every second segment) that get the punch-in zoom."""
+    out, t = [], 0.0
+    for i, (a, b) in enumerate(keep):
+        d = b - a
+        if i % 2 == 1:
+            out.append((t, t + d))
+        t += d
+    return out
+
+
 def build_video_filter(clip: dict, source: dict, out_w: int, out_h: int, keep: list[tuple[float, float]],
                        cutting: bool) -> str:
     """Video chain from [0:v] to [vbase]."""
@@ -128,18 +169,35 @@ def build_video_filter(clip: dict, source: dict, out_w: int, out_h: int, keep: l
         if cutting:
             chain += f",setpts=N/{FPS}/TB"
         chain += f",scale={out_w}:{out_h}:flags=lanczos,setsar=1[vbase]"
-        return chain
+        return _with_zoom(chain, clip, keep, cutting, out_w, out_h)
     # Fit inside the frame over a blurred, zoomed copy of itself.
     if cutting:
         chain += f",setpts=N/{FPS}/TB"
     if abs(out_aspect - src_aspect) < 0.01:
-        return chain + f",scale={out_w}:{out_h}:flags=lanczos,setsar=1[vbase]"
+        return _with_zoom(chain + f",scale={out_w}:{out_h}:flags=lanczos,setsar=1[vbase]", clip, keep, cutting,
+                          out_w, out_h)
     bw, bh = max(2, out_w // 8 // 2 * 2), max(2, out_h // 8 // 2 * 2)
     chain += (f",split[fga][bga];"
               f"[bga]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=8:2,"
               f"scale={out_w}:{out_h},eq=brightness=-0.08[bgb];"
               f"[fga]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease:flags=lanczos[fgb];"
               f"[bgb][fgb]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]")
+    return _with_zoom(chain, clip, keep, cutting, out_w, out_h)
+
+
+def _with_zoom(chain: str, clip: dict, keep, cutting: bool, out_w: int, out_h: int) -> str:
+    """Optionally punch in ~8% on every other segment, so silence cuts read as deliberate edits."""
+    if clip.get("cut_style") != "zoom" or not cutting or len(keep) < 2:
+        return chain
+    wins = zoom_windows(keep)
+    if not wins:
+        return chain
+    zw, zh = int(out_w * ZOOM) // 2 * 2, int(out_h * ZOOM) // 2 * 2
+    enable = "+".join(f"between(t,{a:.4f},{b - 0.001:.4f})" for a, b in wins)
+    chain = chain[: -len("[vbase]")] + "[vpre]"
+    chain += (f";[vpre]split[vz0][vz1];[vz1]scale={zw}:{zh}:flags=lanczos,"
+              f"crop={out_w}:{out_h}:{(zw - out_w) // 2}:{(zh - out_h) // 3}[vzz];"
+              f"[vz0][vzz]overlay=0:0:enable='{enable}',setsar=1[vbase]")
     return chain
 
 
@@ -182,7 +240,8 @@ def build_command(project: dict, clip: dict, settings: dict, out_path: Path, wor
     if end - start < 1.0:
         raise JobError("Clip is shorter than one second; adjust its start and end.")
     keep = keep_segments(start, end, analysis.get("silences", []), float(settings.get("min_silence_seconds", 0.6)),
-                         bool(clip.get("remove_silence", True)))
+                         bool(clip.get("remove_silence", True)),
+                         [w for w in transcript.get("words", []) if not w.get("event")])
     cutting = len(keep) > 1 or keep[0][0] > 0.001
     out_dur = output_duration(keep)
 
@@ -196,7 +255,8 @@ def build_command(project: dict, clip: dict, settings: dict, out_path: Path, wor
         words = clip_words(transcript.get("words", []), clip, keep)
         list_path, band_y = captions.build_caption_track(
             words, out_dur, clip.get("caption_template") or settings["caption_template"], out_w, out_h,
-            clip.get("caption_position") or settings.get("caption_position", "lower"), workdir / "captions")
+            clip.get("caption_position") or settings.get("caption_position", "lower"), workdir / "captions",
+            clip.get("caption_style"))
         if list_path:
             inputs += ["-f", "concat", "-safe", "0", "-i", str(list_path)]
             idx = inputs.count("-i") - 1
@@ -209,7 +269,16 @@ def build_command(project: dict, clip: dict, settings: dict, out_path: Path, wor
         a = "[0:a]aresample=48000"
         if cutting:
             # 1600 samples = exactly one video frame at 48 kHz / 30 fps, so audio and video cut identically
-            a += f",asetnsamples=n=1600:p=0,aselect='{_select_expr(keep)}',asetpts=N/SR/TB"
+            a += ",asetnsamples=n=1600:p=0"
+            dc = _declick_expr(keep, end - start)
+            if dc:
+                a += f",aeval='val(ch)*{dc}':c=same"
+            a += f",aselect='{_select_expr(keep)}',asetpts=N/SR/TB"
+        if clip.get("normalize_audio", settings.get("normalize_audio", True)):
+            # consistent speech loudness across clips (social platforms target about -14 to -16 LUFS)
+            a += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000"
+        # gentle fade at the very start/end so clips never start or stop with a click
+        a += f",afade=t=in:d=0.04,afade=t=out:st={max(0.0, out_dur - 0.08):.3f}:d=0.08"
         graph.append(a + "[aspeech]")
         alabel = "[aspeech]"
 
@@ -303,7 +372,7 @@ def export_clip(ctx: JobContext, project: dict, clip: dict, settings: dict, reso
         raise JobError(f"Cannot create the export folder {folder}: {e}")
     if not os.access(folder, os.W_OK):
         raise JobError(f"The export folder is not writable: {folder}")
-    tag = "vertical" if resolution == "1080x1920" else "landscape"
+    tag = RESOLUTIONS.get(resolution, "clip")
     base = f"{safe_filename(project['name'], 30)}_{safe_filename(clip.get('title', 'clip'), 40)}_{tag}"
     out = unique_path(folder, base)
     result = render_clip(ctx, project, clip, settings, out, resolution, quality, progress_range)

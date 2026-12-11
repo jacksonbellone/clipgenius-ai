@@ -1,0 +1,6 @@
+backend/.venv/
+**/__pycache__/
+.pytest_cache/
+frontend/node_modules/
+*.partial.mp4
+.DS_Store

@@ -1,5 +1,6 @@
+import { formatLabel } from '../components/ui.jsx'
 import { useEffect, useState } from 'react'
-import { FolderSearch, Play, Trash2, History, Loader2, X } from 'lucide-react'
+import { FolderSearch, Play, Trash2, History, Loader2, X, Download } from 'lucide-react'
 import { api, fmtBytes, fmtDate, fmtDur } from '../api.js'
 import { useApp, navigate } from '../App.jsx'
 
@@ -49,7 +50,7 @@ export default function Exports() {
                 <tr key={h.id}>
                   <td><div style={{ fontWeight: 600 }}>{h.clip_title}</div>
                     <div className="small faint" style={{ cursor: 'pointer' }} onClick={() => navigate(`/project/${h.project_id}`)}>{h.project_name}</div></td>
-                  <td><span className="badge">{h.resolution === '1080x1920' ? '9:16' : '16:9'} · {h.resolution}</span></td>
+                  <td><span className="badge">{formatLabel(h.resolution)} · {h.resolution}</span></td>
                   <td className="muted">{fmtDur(h.duration)}</td>
                   <td className="muted">{fmtBytes(h.size)}</td>
                   <td className="muted small">{fmtDate(h.created)}</td>
@@ -57,6 +58,7 @@ export default function Exports() {
                     {h.exists ? h.path : <span className="badge warn">File moved or deleted</span>}</td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <button className="btn sm" disabled={!h.exists} onClick={() => sys('open', h.path)}><Play size={13} /> Play</button>{' '}
+                    <a className={`btn sm ${h.exists ? '' : 'disabled'}`} href={h.exists ? `/api/history/${h.id}/download` : undefined} download title="Download the MP4 through the browser"><Download size={13} /> Download</a>{' '}
                     <button className="btn sm" disabled={!h.exists} onClick={() => sys('reveal', h.path)}><FolderSearch size={13} /> Show</button>
                   </td>
                 </tr>

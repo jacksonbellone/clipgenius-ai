@@ -43,11 +43,16 @@ DEFAULT_SETTINGS = {
     "caption_template": "bold_pop",
     "caption_position": "lower",
     "face_tracking": True,
-    "export_resolution": "1080x1920",
+    "export_resolution": "1080x1920",  # 1080x1920 (9:16) | 1080x1080 (1:1) | 1920x1080 (16:9)
+    "normalize_audio": True,  # even out loudness to -16 LUFS
+    "cut_style": "jump",  # jump | zoom (punch-in on alternate segments after silence cuts)
     "export_quality": "standard",  # draft | standard | high
     "encoder": "auto",  # auto | videotoolbox | x264
     "threads": max(2, min(6, (os.cpu_count() or 4) - 1)),
 }
+
+RESOLUTIONS = ("1080x1920", "1080x1080", "1920x1080")
+PREVIEW_RES = {"1080x1920": "540x960", "1080x1080": "720x720", "1920x1080": "960x540"}
 
 _lock = threading.Lock()
 
@@ -114,7 +119,12 @@ def validate_settings(patch: dict) -> dict:
             value = int(value)
             if not 1 <= value <= 16:
                 raise ValueError("Threads must be between 1 and 16")
-        if key == "export_resolution" and value not in ("1080x1920", "1920x1080"):
+        if key == "normalize_audio":
+            if not isinstance(value, bool):
+                raise ValueError("normalize_audio must be true or false")
+        if key == "cut_style" and value not in ("jump", "zoom"):
+            raise ValueError("Cut style must be 'jump' or 'zoom'")
+        if key == "export_resolution" and value not in RESOLUTIONS:
             raise ValueError("Unsupported resolution")
         if key == "export_quality" and value not in ("draft", "standard", "high"):
             raise ValueError("Unsupported quality")

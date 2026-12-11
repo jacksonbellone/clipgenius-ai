@@ -240,6 +240,30 @@ def refine_bounds(speech: list[dict], i0: int, i1: int, duration: float,
     return round(start, 3), round(end, 3)
 
 
+def snap_to_words(words: list[dict], start: float, end: float, duration: float) -> tuple[float, float]:
+    """Move a user-chosen range outward so it never cuts through a word.
+
+    A word counts as cut if the boundary falls inside it; the boundary is moved to
+    just before (start) / after (end) that word, into the gap around it.
+    """
+    speech = [w for w in words if not w.get("event")]
+    if not speech:
+        return start, end
+    for k, w in enumerate(speech):
+        if w["s"] < start < w["e"]:
+            lo = speech[k - 1]["e"] + 0.03 if k else 0.0
+            start = min(max(lo, w["s"] - 0.08), w["s"])  # words may touch: never land inside one
+            break
+    for k, w in enumerate(speech):
+        if w["s"] < end < w["e"]:
+            hi = speech[k + 1]["s"] - 0.04 if k + 1 < len(speech) else duration
+            end = max(min(hi, w["e"] + 0.15), w["e"])
+            break
+    start = max(0.0, min(start, end - 0.5))
+    end = min(duration, max(end, start + 0.5))
+    return round(start, 3), round(end, 3)
+
+
 def find_highlights(words: list[dict], env: np.ndarray, silences: list[list[float]], duration: float,
                     num_clips: int = 5, min_len: float = 20, max_len: float = 60,
                     markers: dict | None = None) -> list[dict]:
@@ -254,6 +278,10 @@ def find_highlights(words: list[dict], env: np.ndarray, silences: list[list[floa
     speech = [w for w in words if not w.get("event")]
     events = [w for w in words if w.get("event")]
     stats = _stats(env, words, sentences)
+    markers = dict(markers or {})
+    if "topics" not in markers:
+        from .segments import topic_boundaries
+        markers["topics"] = topic_boundaries(sentences)
     marks = sentence_marks(sentences, markers)
     candidates = []
 

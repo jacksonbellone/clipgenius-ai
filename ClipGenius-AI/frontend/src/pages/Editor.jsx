@@ -1,13 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Play, Pause, SkipBack, Download, Loader2, Film, ZoomIn, ZoomOut, Music, Upload, Repeat, CornerDownRight, CornerDownLeft, Check, ScanFace, AlertTriangle, Wand2 } from 'lucide-react'
+import { Play, Pause, SkipBack, Download, Loader2, Film, ZoomIn, ZoomOut, Music, Upload, Repeat, CornerDownRight, CornerDownLeft, Check, ScanFace, AlertTriangle, Wand2, RefreshCw, RotateCcw, Pencil, Users, Bookmark } from 'lucide-react'
 import { api, uploadFile, fmtTime, fmtDur, cropCentre } from '../api.js'
 import { useApp, navigate } from '../App.jsx'
-import { ExportDialog, Modal, ScoreBadge, Seg, Toggle } from '../components/ui.jsx'
+import { ExportDialog, Modal, ScoreBadge, Seg, Toggle, FORMATS } from '../components/ui.jsx'
 
-const WORDS_PER_PAGE = { bold_pop: 3, boxed: 4, karaoke: 6, neon: 3, minimal: 7 }
+const FONT_CSS = {
+  arial_black: '"Arial Black", Impact, sans-serif', impact: 'Impact, "Arial Black", sans-serif',
+  helvetica_bold: 'Helvetica, Arial, sans-serif', helvetica_neue: '"Helvetica Neue", Helvetica, sans-serif',
+  avenir_heavy: '"Avenir Next", Avenir, sans-serif', avenir: '"Avenir Next", Avenir, sans-serif',
+  futura: 'Futura, "Trebuchet MS", sans-serif', rounded: '"Arial Rounded MT Bold", Arial, sans-serif',
+  arial_bold: 'Arial, sans-serif', verdana: 'Verdana, sans-serif', trebuchet: '"Trebuchet MS", sans-serif',
+  georgia: 'Georgia, serif', courier: '"Courier New", monospace', comic: '"Comic Sans MS", cursive',
+}
+const FONT_WEIGHT = { avenir: 500, avenir_heavy: 900 }
+const TPL_SIZE = { bold_pop: 92, boxed: 80, karaoke: 76, neon: 88, minimal: 64, clean_pro: 72 }
+const POS_Y = { upper: 0.22, middle: 0.5, lower: 0.70 }
+const RES_ASPECT = { '1080x1920': 9 / 16, '1080x1080': 1, '1920x1080': 16 / 9 }
+// must match captions.safe_area() in the backend
+const safeArea = (aspect) => (aspect < 1 / 1.2 ? [0.06, 0.87, 0.12, 0.78] : Math.abs(aspect - 1) < 0.2 ? [0.06, 0.94, 0.08, 0.88] : [0.05, 0.95, 0.06, 0.92])
 
 /* ------------------------------------------------------------------ timeline */
-function Timeline({ duration, view, clip, time, waveform, rate, silences, minSilence, onSeek, onRange }) {
+function Timeline({ duration, view, clip, time, waveform, rate, silences, minSilence, onSeek, onRange, speakers = [], topics = [] }) {
   const ref = useRef(null)
   const canvas = useRef(null)
   const [drag, setDrag] = useState(null)
@@ -73,6 +86,8 @@ function Timeline({ duration, view, clip, time, waveform, rate, silences, minSil
         <div className="tl-range" style={{ left: `${toX(clip.start)}%`, width: `${toX(clip.end) - toX(clip.start)}%` }} />
         <div className="tl-handle" style={{ left: `${toX(clip.start)}%` }} onPointerDown={(e) => { e.stopPropagation(); setDrag('start') }} title="Drag to change the start" />
         <div className="tl-handle" style={{ left: `${toX(clip.end)}%` }} onPointerDown={(e) => { e.stopPropagation(); setDrag('end') }} title="Drag to change the end" />
+        {speakers.filter((m) => m.t >= vs && m.t <= ve).map((m) => <div key={'s' + m.t} className="tl-mark speaker" style={{ left: `${toX(m.t)}%` }} title={`Likely speaker change at ${fmtTime(m.t)}`} />)}
+        {topics.filter((m) => m.t >= vs && m.t <= ve).map((m) => <div key={'t' + m.t} className="tl-mark topic" style={{ left: `${toX(m.t)}%` }} title={`Likely topic change at ${fmtTime(m.t)}`} />)}
         {time >= vs && time <= ve && <div className="tl-playhead" style={{ left: `${toX(time)}%` }} />}
       </div>
       <div className="tl-ruler">{Array.from({ length: ticks + 1 }, (_, i) => <span key={i}>{fmtTime(vs + ((ve - vs) * i) / ticks)}</span>)}</div>
@@ -81,39 +96,100 @@ function Timeline({ duration, view, clip, time, waveform, rate, silences, minSil
 }
 
 /* ------------------------------------------------------- live caption overlay */
-function LiveCaption({ words, clip, t, template, position }) {
-  const per = WORDS_PER_PAGE[template] || 3
-  const inClip = words.filter((w) => !w.event && w.s < clip.end && w.e > clip.start)
-  const pages = []
-  let cur = []
-  for (const w of inClip) {
-    if (cur.length && (cur.length >= per || w.s - cur[cur.length - 1].e > 0.6 || /[.!?]$/.test(cur[cur.length - 1].w))) { pages.push(cur); cur = [] }
-    cur.push(w)
-  }
-  if (cur.length) pages.push(cur)
-  const page = pages.find((p, i) => t >= p[0].s && t < Math.min(pages[i + 1]?.[0].s ?? Infinity, p[p.length - 1].e + 0.5))
-  if (!page) return null
+// Uses the backend's own phrase grouping and keyword marks, and the same style/safe-area rules,
+// so the live preview matches the export closely ("Render preview" is pixel-exact).
+function LiveCaption({ pages, t, tpl, style, position, aspect, boxW, boxH }) {
+  if (!tpl) return null
+  const idx = pages.findIndex((p, i) => t >= p[0].s && t < Math.min(pages[i + 1]?.[0].s ?? Infinity, p[p.length - 1].e + 0.6))
+  if (idx < 0) return null
+  const page = pages[idx]
   const active = page.reduce((a, w, i) => (t >= w.s ? i : a), 0)
-  const upper = ['bold_pop', 'boxed', 'neon'].includes(template)
-  const top = { upper: '22%', middle: '50%', lower: '72%' }[position] || '72%'
+  const d = tpl.defaults || {}
+  const st = { ...d, ...style }
+  const upper = st.upper
+  const unit = Math.min(boxW, boxH) / 1080
+  const fontPx = (TPL_SIZE[tpl.id] || 80) * ((style.size || 100) / 100) * unit
+  const [l, r, top, bottom] = safeArea(aspect)
+  const bandH = fontPx * 3.6
+  const centre = style.y ?? POS_Y[position] ?? 0.7
+  const y = Math.min(Math.max(top * boxH, centre * boxH - bandH / 2), Math.max(top * boxH, bottom * boxH - bandH)) + bandH / 2
+  const strokePx = Math.max(0, (st.stroke_w || 0) * unit)
   const base = {
-    bold_pop: { color: '#fff', WebkitTextStroke: '1.5px #000', textShadow: '0 2px 0 #000', fontFamily: '"Arial Black", Impact, sans-serif' },
-    boxed: { color: '#fff', WebkitTextStroke: '1px #000', fontFamily: 'Arial, sans-serif' },
-    karaoke: { color: '#fff', WebkitTextStroke: '1px #000', fontFamily: '"Arial Rounded MT Bold", Arial, sans-serif', fontSize: 16 },
-    neon: { color: '#7DF9FF', textShadow: '0 0 8px #00E5FF, 0 0 2px #00E5FF', fontFamily: 'Futura, sans-serif' },
-    minimal: { color: '#fff', textShadow: '1px 2px 4px rgba(0,0,0,.8)', fontWeight: 600, fontSize: 15, fontFamily: '"Avenir Next", Helvetica, sans-serif' },
-  }[template] || {}
-  const activeStyle = {
-    bold_pop: { color: '#FFE600', transform: 'scale(1.08)' }, boxed: { background: '#7C5CFF', borderRadius: 5, padding: '0 4px' },
-    karaoke: { color: '#39FF88' }, neon: { color: '#FF4FD8', textShadow: '0 0 10px #FF4FD8' }, minimal: {},
-  }[template] || {}
+    position: 'absolute', left: `${l * 100}%`, width: `${(r - l) * 100}%`, top: y, transform: 'translateY(-50%)',
+    textAlign: 'center', lineHeight: 1.22, fontSize: fontPx, fontFamily: FONT_CSS[st.font] || 'sans-serif',
+    fontWeight: FONT_WEIGHT[st.font] || 800, color: st.fill, pointerEvents: 'none',
+    WebkitTextStroke: strokePx ? `${strokePx}px ${st.stroke}` : undefined, paintOrder: 'stroke fill',
+    textShadow: tpl.id === 'neon' ? '0 0 8px #00E5FF' : tpl.id === 'minimal' ? '1px 2px 4px rgba(0,0,0,.8)' : undefined,
+  }
   return (
-    <div className="live-cap" style={{ top, transform: 'translateY(-50%)', ...base }}>
-      {page.map((w, i) => (
-        <span key={i} style={i === active || (template === 'karaoke' && i < active) ? activeStyle : undefined}>
-          {upper ? w.w.toUpperCase().replace(/[.,;:]+$/, '') : w.w}
-        </span>
-      ))}
+    <div style={base}>
+      <span style={style.box ? { background: 'rgba(0,0,0,.6)', borderRadius: fontPx * 0.28, padding: `${fontPx * 0.1}px ${fontPx * 0.28}px`, boxDecorationBreak: 'clone', WebkitBoxDecorationBreak: 'clone' } : undefined}>
+        {page.map((w, i) => {
+          const on = i === active || (tpl.id === 'karaoke' && i < active)
+          const key = st.emphasis && w.key
+          const ws = { color: on ? st.active_fill : key ? st.emphasis_fill : st.fill, display: 'inline-block', margin: `0 ${fontPx * 0.13}px` }
+          if (i === active && tpl.id === 'boxed') Object.assign(ws, { background: '#7C5CFF', borderRadius: fontPx * 0.18, padding: `0 ${fontPx * 0.18}px` })
+          if (key && !on) ws.transform = 'scale(1.06)'
+          return <span key={i} style={ws}>{upper ? w.w.toUpperCase().replace(/[.,;:]+$/, '') : w.w}</span>
+        })}
+      </span>
+    </div>
+  )
+}
+
+/* ---------------------------------------------------------- caption style */
+function CaptionStyle({ tpl, style, fonts, onChange }) {
+  const d = tpl?.defaults || {}
+  const v = (k) => style[k] ?? d[k]
+  const set = (patch) => onChange({ ...style, ...patch })
+  const colour = (k, label) => (
+    <label className="colour"><input type="color" value={v(k) || '#ffffff'} onChange={(e) => set({ [k]: e.target.value.toUpperCase() })} /><span>{label}</span></label>
+  )
+  return (
+    <div className="stack" style={{ gap: 10, marginTop: 12 }}>
+      <div className="field"><label>Font</label>
+        <select className="select" value={v('font')} onChange={(e) => set({ font: e.target.value })}>
+          {fonts.filter((f) => f.available).map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}
+        </select></div>
+      <div className="field"><label>Size: {style.size || 100}%</label>
+        <input type="range" min="50" max="200" step="5" value={style.size || 100} onChange={(e) => set({ size: +e.target.value })} /></div>
+      <div className="colours">{colour('fill', 'Text')}{colour('active_fill', 'Spoken word')}{colour('emphasis_fill', 'Keywords')}{colour('stroke', 'Outline')}</div>
+      <div className="field"><label>Outline width: {v('stroke_w')}</label>
+        <input type="range" min="0" max="20" step="1" value={v('stroke_w') ?? 0} onChange={(e) => set({ stroke_w: +e.target.value })} /></div>
+      <div className="field"><label>Words per caption: {v('words_per_page')}</label>
+        <input type="range" min="1" max="10" step="1" value={v('words_per_page') ?? 3} onChange={(e) => set({ words_per_page: +e.target.value })} /></div>
+      <div className="field"><label>Vertical position {style.y != null ? `: ${Math.round(style.y * 100)}%` : '(preset)'}</label>
+        <input type="range" min="0" max="1" step="0.01" value={style.y ?? 0.7} onChange={(e) => set({ y: +e.target.value })} />
+        <span className="hint">Captions are always kept inside the platform safe area, clear of app buttons and descriptions.</span></div>
+      <Toggle label="UPPERCASE" checked={!!v('upper')} onChange={(x) => set({ upper: x })} />
+      <Toggle label="Highlight keywords" hint="Numbers, names and strong words get the keyword colour" checked={!!v('emphasis')} onChange={(x) => set({ emphasis: x })} />
+      <Toggle label="Background box" hint="Dark box behind each line for busy backgrounds" checked={!!style.box} onChange={(x) => set({ box: x })} />
+      <button className="btn sm ghost" onClick={() => onChange({})}><RotateCcw size={13} /> Reset to template</button>
+    </div>
+  )
+}
+
+/* ---------------------------------------------------------- phrase editor */
+function CaptionLines({ pages, onSave, onSeek, t }) {
+  const [editing, setEditing] = useState(null)
+  if (!pages.length) return <div className="small faint">No speech in this clip.</div>
+  return (
+    <div className="cap-lines">
+      {pages.map((p, k) => {
+        const now = t >= p[0].s && t < (pages[k + 1]?.[0].s ?? p[p.length - 1].e + 0.6)
+        const text = p.map((w) => w.w).join(' ')
+        return (
+          <div key={p[0].i + '-' + k} className={`cap-line ${now ? 'now' : ''}`}>
+            <span className="mono faint small" style={{ cursor: 'pointer', minWidth: 46 }} onClick={() => onSeek(p[0].s)}>{fmtTime(p[0].s)}</span>
+            {editing === k
+              ? <input autoFocus className="input sm" defaultValue={text} onFocus={(e) => e.target.select()}
+                  onBlur={(e) => { setEditing(null); if (e.target.value.trim() && e.target.value.trim() !== text) onSave(p.map((w) => w.i), e.target.value.trim()) }}
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') setEditing(null) }} />
+              : <span className="cap-text" onClick={() => onSeek(p[0].s)} onDoubleClick={() => setEditing(k)}>{text}</span>}
+            {editing !== k && <button className="btn sm ghost icon" title="Edit this caption" onClick={() => setEditing(k)}><Pencil size={12} /></button>}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -137,6 +213,13 @@ export default function Editor({ pid, cid }) {
   const [previewJob, setPreviewJob] = useState(null)
   const [showPreview, setShowPreview] = useState(null)
   const [error, setError] = useState(null)
+  const [pages, setPages] = useState([])
+  const [fonts, setFonts] = useState([])
+  const [format, setFormat] = useState(settings?.export_resolution || '1080x1920')
+  const [regen, setRegen] = useState(false)
+  const [capJob, setCapJob] = useState(null)
+  const formatRef = useRef(format)
+  formatRef.current = format
   const video = useRef(null)
   const canvas = useRef(null)
   const saveTimer = useRef(null)
@@ -164,14 +247,25 @@ export default function Editor({ pid, cid }) {
       api.get(`/api/projects/${pid}/analysis`).then(setAnalysis)
       api.get('/api/templates').then(setTemplates)
       api.get('/api/music').then(setMusic)
+      api.get('/api/fonts').then(setFonts)
     })()
   }, [load, pid])
 
+  const loadPages = useCallback(() => {
+    api.get(`/api/projects/${pid}/clips/${cid}/caption-pages`).then(setPages).catch(() => {})
+  }, [pid, cid])
+
   useEffect(() => onJobDone((j) => {
+    if (j.kind === 'captions' && j.project_id === pid) {
+      api.get(`/api/projects/${pid}/transcript`).then((t) => setWords(t.words || []))
+      loadPages(); load()
+      if (j.status === 'done') toast('Captions regenerated', 'good')
+      return
+    }
     if (j.clip_id !== cid) return
     if (j.kind === 'track') load()
     if (j.kind === 'preview' && j.status === 'done') setShowPreview(Date.now())
-  }), [onJobDone, cid, load])
+  }), [onJobDone, cid, pid, load, loadPages, toast])
 
   // ---- persistence (debounced PATCH)
   const persist = useCallback((patch, delay = 500) => {
@@ -180,11 +274,13 @@ export default function Editor({ pid, cid }) {
     saveTimer.current = setTimeout(async () => {
       try {
         const r = await api.patch(`/api/projects/${pid}/clips/${cid}`, patch)
-        setClip((c) => ({ ...c, text: r.clip.text, thumb: r.clip.thumb }))
+        setClip((c) => ({ ...c, text: r.clip.text, thumb: r.clip.thumb, start: r.clip.start, end: r.clip.end }))
         setSaved('saved')
+        loadPages()
       } catch (e) { setSaved('error'); toast(e.message, 'bad') }
     }, delay)
-  }, [pid, cid, toast])
+  }, [pid, cid, toast, loadPages])
+  useEffect(() => { if (clip) loadPages() }, [words, clip?.id]) // eslint-disable-line
   const pending = useRef({})
   const change = (patch, delay) => {
     setClip((c) => ({ ...c, ...patch }))
@@ -209,8 +305,9 @@ export default function Editor({ pid, cid }) {
         if (c && v.videoWidth) {
           const g = c.getContext('2d')
           const W = v.videoWidth, H = v.videoHeight
-          const cw = Math.min(W, H * 9 / 16), ch = Math.min(H, W * 16 / 9)
-          if (cl.crop_mode === 'fit' || W / H <= 9 / 16 + 0.01) {
+          const A = RES_ASPECT[formatRef.current] || 9 / 16
+          const cw = Math.min(W, H * A), ch = Math.min(H, W / A)
+          if (cl.crop_mode === 'fit' || W / H <= A + 0.01) {
             g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height)
             const s = Math.min(c.width / W, c.height / H)
             g.filter = 'blur(14px) brightness(0.8)'
@@ -223,6 +320,7 @@ export default function Editor({ pid, cid }) {
             if (cl.crop_mode === 'manual') left = (W - cw) * (cl.manual_x ?? 0.5)
             else left = Math.min(W - cw, Math.max(0, cropCentre(cl, t - cl.start) * W - cw / 2))
             g.drawImage(v, left, (H - ch) / 2, cw, ch, 0, 0, c.width, c.height)
+            // punch-in zoom preview is only shown in "Render preview" (it depends on the cut points)
           }
         }
       }
@@ -271,8 +369,20 @@ export default function Editor({ pid, cid }) {
     } catch (e) { toast(e.message, 'bad') }
   }
 
+  const savePhrase = async (indices, text) => {
+    try {
+      await api.patch(`/api/projects/${pid}/transcript`, { phrase: { indices, text } })
+      const t = await api.get(`/api/projects/${pid}/transcript`)
+      setWords(t.words || [])
+      toast('Caption updated', 'good', 2000)
+    } catch (e) { toast(e.message, 'bad') }
+  }
+  const regenerate = async (model, language) => {
+    setRegen(false)
+    try { const j = await api.post(`/api/projects/${pid}/captions/regenerate`, { model, language }); setCapJob(j.id); toast('Regenerating captions…', 'good', 2000) } catch (e) { toast(e.message, 'bad') }
+  }
   const renderPreview = async () => {
-    try { const j = await api.post(`/api/projects/${pid}/clips/${cid}/preview`); setPreviewJob(j.id) } catch (e) { toast(e.message, 'bad') }
+    try { const j = await api.post(`/api/projects/${pid}/clips/${cid}/preview`, { resolution: format }); setPreviewJob(j.id) } catch (e) { toast(e.message, 'bad') }
   }
   const uploadMusic = async (file) => {
     try {
@@ -291,8 +401,16 @@ export default function Editor({ pid, cid }) {
   if (!project || !clip || !view) return <div className="page"><Loader2 className="spin" /></div>
 
   const src = project.source
-  const canCrop = src.width / src.height > 9 / 16 + 0.01
-  const cw = Math.min(src.width, src.height * 9 / 16)
+  const aspect = RES_ASPECT[format] || 9 / 16
+  const canCrop = src.width / src.height > aspect + 0.01
+  const cw = Math.min(src.width, src.height * aspect)
+  const fmtName = { '1080x1920': '9:16', '1080x1080': '1:1', '1920x1080': '16:9' }[format]
+  const tpl = templates.find((x) => x.id === clip.caption_template)
+  const capStyle = clip.caption_style || {}
+  const pvW = aspect >= 1 ? 480 : aspect === 1 ? 400 : 360
+  const pvH = Math.round(pvW / aspect)
+  const cJob = jobs.find((j) => j.id === capJob || (j.kind === 'captions' && j.project_id === pid && ['queued', 'running'].includes(j.status)))
+  const cBusy = cJob && ['queued', 'running'].includes(cJob.status)
   const rel = time - clip.start
   let boxLeft = null
   if (canCrop && clip.crop_mode !== 'fit') {
@@ -346,12 +464,14 @@ export default function Editor({ pid, cid }) {
                 </div>
               </div>
               <div className="stack" style={{ gap: 6, alignItems: 'center' }}>
-                <div className="vertical-preview">
-                  <canvas ref={canvas} width={360} height={640} style={{ width: '100%', height: '100%' }} />
+                <Seg value={format} onChange={setFormat} options={FORMATS.map(([v]) => [v, { '1080x1920': '9:16', '1080x1080': '1:1', '1920x1080': '16:9' }[v]])} />
+                <div className="vertical-preview" style={{ width: aspect >= 1 ? 300 : aspect === 1 ? 260 : 230, aspectRatio: `${aspect}` }}>
+                  <canvas ref={canvas} width={pvW} height={pvH} style={{ width: '100%', height: '100%' }} />
                   {clip.captions && time >= clip.start && time <= clip.end &&
-                    <LiveCaption words={words} clip={clip} t={time} template={clip.caption_template} position={clip.caption_position} />}
+                    <LiveCaption pages={pages} t={time} tpl={tpl} style={capStyle} position={clip.caption_position} aspect={aspect}
+                      boxW={aspect >= 1 ? 300 : aspect === 1 ? 260 : 230} boxH={(aspect >= 1 ? 300 : aspect === 1 ? 260 : 230) / aspect} />}
                 </div>
-                <div className="small faint" style={{ textAlign: 'center', maxWidth: 230 }}>Live 9:16 preview (approximate).<br />“Render preview” shows the exact result.</div>
+                <div className="small faint" style={{ textAlign: 'center', maxWidth: 260 }}>Live {fmtName} preview.<br />“Render preview” shows the exact result.</div>
               </div>
             </div>
           </div>
@@ -361,12 +481,15 @@ export default function Editor({ pid, cid }) {
               <h3>Timeline</h3>
               <div className="row small muted">
                 <span><span style={{ display: 'inline-block', width: 10, height: 10, background: 'rgba(239,68,68,.45)', borderRadius: 2, verticalAlign: -1 }} /> silence to cut</span>
+                <span><Users size={12} color="#38bdf8" style={{ verticalAlign: -2 }} /> speaker change</span>
+                <span><Bookmark size={12} color="#f59e0b" style={{ verticalAlign: -2 }} /> topic change</span>
                 <button className="btn sm icon" onClick={() => zoom(0.6)} title="Zoom in"><ZoomIn size={14} /></button>
                 <button className="btn sm icon" onClick={() => zoom(1.6)} title="Zoom out"><ZoomOut size={14} /></button>
               </div>
             </div>
             <Timeline duration={src.duration} view={view} clip={clip} time={time} waveform={analysis.waveform} rate={analysis.waveform_rate || 4}
-              silences={analysis.silences || []} minSilence={minSilence} onSeek={seek} onRange={setRange} />
+              silences={analysis.silences || []} minSilence={minSilence} onSeek={seek} onRange={setRange}
+              speakers={analysis.speakers || []} topics={analysis.topics || []} />
             <div className="row wrap" style={{ marginTop: 12, gap: 16 }}>
               <div className="field" style={{ width: 130 }}><label>Start (s)</label>
                 <input className="input" type="number" step="0.1" value={clip.start} onChange={(e) => setClip({ ...clip, start: +e.target.value })} onBlur={() => setRange(clip.start, clip.end, true)} /></div>
@@ -374,15 +497,24 @@ export default function Editor({ pid, cid }) {
                 <input className="input" type="number" step="0.1" value={clip.end} onChange={(e) => setClip({ ...clip, end: +e.target.value })} onBlur={() => setRange(clip.start, clip.end, true)} /></div>
               <div className="stack" style={{ gap: 2 }}>
                 <span className="small muted">Length {fmtDur(clip.end - clip.start)}{cutSecs > 0.5 && <> → about <b>{fmtDur(clip.end - clip.start - cutSecs)}</b> after removing silence</>}</span>
-                <span className="small faint">Drag the purple handles, or press <span className="kbd">I</span> / <span className="kbd">O</span> to set start / end at the playhead.</span>
+                <span className="small faint">Drag the purple handles, or press <span className="kbd">I</span> / <span className="kbd">O</span>. Edges snap to word boundaries, so words are never cut off.</span>
               </div>
             </div>
           </div>
 
           <div className="card">
             <div className="spread" style={{ marginBottom: 10 }}>
-              <h3>Transcript & captions</h3>
-              <span className="small faint">Click a word to jump · double-click to fix a caption typo</span>
+              <h3>Captions in this clip</h3>
+              <button className="btn sm" disabled={cBusy} onClick={() => setRegen(true)}>
+                {cBusy ? <><Loader2 size={13} className="spin" /> {cJob.stage} {Math.round((cJob.progress || 0) * 100)}%</> : <><RefreshCw size={13} /> Regenerate captions</>}</button>
+            </div>
+            <CaptionLines pages={pages} t={time} onSeek={seek} onSave={savePhrase} />
+          </div>
+
+          <div className="card">
+            <div className="spread" style={{ marginBottom: 10 }}>
+              <h3>Transcript</h3>
+              <span className="small faint">Click a word to jump · double-click to fix a single word</span>
             </div>
             <div className="transcript">
               {transcriptWords.length === 0 && <span className="faint">No speech detected in this part of the video.</span>}
@@ -390,7 +522,7 @@ export default function Editor({ pid, cid }) {
                 const inClip = w.s >= clip.start && w.s < clip.end
                 const now = time >= w.s && time < w.e
                 return editWord === w.i
-                  ? <input key={w.i} autoFocus className="tw-edit" defaultValue={w.w} onBlur={(e) => saveWord(w.i, e.target.value)}
+                  ? <input key={w.i} autoFocus className="tw-edit" defaultValue={w.w} onFocus={(e) => e.target.select()} onBlur={(e) => saveWord(w.i, e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); if (e.key === 'Escape') setEditWord(null) }} />
                   : <span key={w.i} className={`tw ${inClip ? '' : 'out'} ${now ? 'now' : ''}`} onClick={() => seek(w.s)} onDoubleClick={() => setEditWord(w.i)}>{w.w} </span>
               })}
@@ -418,13 +550,18 @@ export default function Editor({ pid, cid }) {
               </div>
               <div className="spread" style={{ marginTop: 12 }}>
                 <span className="small muted">Position</span>
-                <Seg value={clip.caption_position} onChange={(v) => change({ caption_position: v }, 0)} options={[['upper', 'Top'], ['middle', 'Middle'], ['lower', 'Bottom']]} />
+                <Seg value={capStyle.y != null ? '' : clip.caption_position} onChange={(v) => { const { y, ...rest } = capStyle; change({ caption_position: v, caption_style: rest }, 0) }} options={[['upper', 'Top'], ['middle', 'Middle'], ['lower', 'Bottom']]} />
               </div>
+              <details className="style-box">
+                <summary>Customise style</summary>
+                <img className="style-sample" alt="Style sample" src={`/api/templates/${clip.caption_template}/preview.png?text=${encodeURIComponent('Earn $100 today')}&style=${encodeURIComponent(JSON.stringify(capStyle))}`} />
+                <CaptionStyle tpl={tpl} style={capStyle} fonts={fonts} onChange={(st) => change({ caption_style: st }, 400)} />
+              </details>
             </>}
           </div>
 
           <div className="card">
-            <div className="section-label">Framing (9:16)</div>
+            <div className="section-label">Framing ({fmtName})</div>
             {canCrop ? <>
               <Seg value={clip.crop_mode} onChange={(v) => change({ crop_mode: v }, 0)} options={[['face', 'Face track'], ['center', 'Center'], ['manual', 'Manual'], ['fit', 'Fit']]} />
               {clip.crop_mode === 'face' && (
@@ -439,12 +576,18 @@ export default function Editor({ pid, cid }) {
                   <input type="range" min="0" max="1" step="0.01" value={clip.manual_x ?? 0.5} onChange={(e) => change({ manual_x: +e.target.value }, 400)} /></div>
               )}
               {clip.crop_mode === 'fit' && <div className="small faint" style={{ marginTop: 10 }}>Whole frame shown over a blurred background.</div>}
-            </> : <div className="small muted">This video is already vertical: it is used full-frame.</div>}
+            </> : <div className="small muted">The video already fits {fmtName}: it is used full-frame.</div>}
           </div>
 
           <div className="card">
             <div className="section-label">Audio</div>
-            <Toggle label="Remove silences" hint={`Cuts pauses over ${minSilence}s${cutSecs > 0.5 ? ` · saves ~${cutSecs.toFixed(1)}s` : ''}`} checked={clip.remove_silence} onChange={(v) => change({ remove_silence: v }, 0)} />
+            <Toggle label="Remove silences" hint={`Cuts pauses over ${minSilence}s${cutSecs > 0.5 ? ` · saves ~${cutSecs.toFixed(1)}s` : ''} · never inside a word, with click-free audio fades`} checked={clip.remove_silence} onChange={(v) => change({ remove_silence: v }, 0)} />
+            {clip.remove_silence && <div className="spread" style={{ margin: '6px 0 4px' }}>
+              <span className="small muted">Cut style</span>
+              <Seg value={clip.cut_style || 'jump'} onChange={(v) => change({ cut_style: v }, 0)} options={[['jump', 'Clean cut'], ['zoom', 'Zoom cut']]} />
+            </div>}
+            {clip.remove_silence && clip.cut_style === 'zoom' && <div className="hint">Subtle 8% punch-in on every other segment, so cuts look intentional. Visible in “Render preview”.</div>}
+            <Toggle label="Even out loudness" hint="Normalise speech to -16 LUFS (social media standard)" checked={clip.normalize_audio ?? settings?.normalize_audio ?? true} onChange={(v) => change({ normalize_audio: v }, 0)} />
             <div className="divider" />
             <div className="field">
               <label><Music size={12} style={{ verticalAlign: -1 }} /> Background music</label>
@@ -472,9 +615,10 @@ export default function Editor({ pid, cid }) {
         </div>
       </div>
 
-      {exporting && <ExportDialog project={project} clipIds={[cid]} onClose={() => setExporting(false)} />}
+      {exporting && <ExportDialog project={project} clipIds={[cid]} defaultResolution={format} onClose={() => setExporting(false)} />}
+      {regen && <RegenDialog project={project} settings={settings} onClose={() => setRegen(false)} onGo={regenerate} />}
       {showPreview && (
-        <Modal title="Rendered preview (low resolution)" onClose={() => setShowPreview(null)} footer={<>
+        <Modal title={`Rendered preview, ${fmtName} (low resolution)`} onClose={() => setShowPreview(null)} footer={<>
           <span className="small faint" style={{ marginRight: 'auto' }}>This is exactly what will be exported, at lower resolution and quality.</span>
           <button className="btn" onClick={() => setShowPreview(null)}>Close</button>
           <button className="btn primary" onClick={() => { setShowPreview(null); setExporting(true) }}><Download size={16} /> Export full quality</button></>}>
@@ -484,5 +628,30 @@ export default function Editor({ pid, cid }) {
         </Modal>
       )}
     </div>
+  )
+}
+
+const LANGS = [['', 'Same as before'], ['en', 'English'], ['auto', 'Auto-detect'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['it', 'Italian'], ['pt', 'Portuguese'], ['nl', 'Dutch'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['hi', 'Hindi'], ['ru', 'Russian'], ['ar', 'Arabic'], ['tr', 'Turkish'], ['pl', 'Polish']]
+
+function RegenDialog({ project, settings, onClose, onGo }) {
+  const { health } = useApp()
+  const [model, setModel] = useState(settings?.whisper_model || 'base')
+  const [language, setLanguage] = useState('')
+  return (
+    <Modal title="Regenerate captions" onClose={onClose} footer={<>
+      <button className="btn" onClick={onClose}>Cancel</button>
+      <button className="btn primary" onClick={() => onGo(model, language || null)}><RefreshCw size={15} /> Regenerate</button></>}>
+      <div className="stack">
+        <p className="small muted" style={{ margin: 0 }}>Transcribes the whole video again and re-syncs every word to the audio. Your clips, trims and styles are kept; manual caption edits are replaced. A bigger model is more accurate but slower (it downloads once if needed).</p>
+        <div className="field"><label>Speech model</label>
+          <select className="select" value={model} onChange={(e) => setModel(e.target.value)}>
+            {Object.entries(health?.model_info || { tiny: {}, base: {}, small: {} }).map(([k, v]) => <option key={k} value={k}>{k}{v.size_mb ? ` · ${v.size_mb} MB` : ''}{v.description ? ` · ${v.description}` : ''}</option>)}
+          </select></div>
+        <div className="field"><label>Spoken language</label>
+          <select className="select" value={language} onChange={(e) => setLanguage(e.target.value)}>
+            {LANGS.map(([v, l]) => <option key={v} value={v}>{l}{v === '' && project.language ? ` (${project.language})` : ''}</option>)}
+          </select></div>
+      </div>
+    </Modal>
   )
 }

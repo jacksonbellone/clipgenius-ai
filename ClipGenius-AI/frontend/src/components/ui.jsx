@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { X, FolderOpen, Download, Smartphone, Monitor, Loader2, Info } from 'lucide-react'
+import { X, FolderOpen, Download, Smartphone, Monitor, Loader2, Info, Square } from 'lucide-react'
 import { api, fmtDur, objectPositionFor } from '../api.js'
 import { useApp, navigate } from '../App.jsx'
 
@@ -108,9 +108,12 @@ export function ClipPreviewModal({ project, clip, onClose, onEdit }) {
   )
 }
 
-export function ExportDialog({ project, clipIds, onClose }) {
+export const FORMATS = [['1080x1920', 'Vertical 9:16', '1080 × 1920 · TikTok, Shorts, Reels'], ['1080x1080', 'Square 1:1', '1080 × 1080 · Instagram, LinkedIn, X'], ['1920x1080', 'Landscape 16:9', '1920 × 1080 · YouTube']]
+export const formatLabel = (r) => ({ '1080x1920': '9:16', '1080x1080': '1:1', '1920x1080': '16:9' }[r] || r)
+
+export function ExportDialog({ project, clipIds, onClose, defaultResolution }) {
   const { settings, toast, setSettings } = useApp()
-  const [resolution, setResolution] = useState(settings?.export_resolution || '1080x1920')
+  const [resolution, setResolution] = useState(defaultResolution || settings?.export_resolution || '1080x1920')
   const [quality, setQuality] = useState(settings?.export_quality || 'standard')
   const [folder, setFolder] = useState(settings?.export_dir || '')
   const [busy, setBusy] = useState(false)
@@ -138,8 +141,8 @@ export function ExportDialog({ project, clipIds, onClose }) {
       <div className="stack">
         <div className="field">
           <label>Format</label>
-          <div className="grid" style={{ gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            {[['1080x1920', 'Vertical 9:16', '1080 × 1920 · TikTok, Shorts, Reels', Smartphone], ['1920x1080', 'Landscape 16:9', '1920 × 1080 · YouTube', Monitor]].map(([v, t, d, Icon]) => (
+          <div className="grid" style={{ gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+            {FORMATS.map(([v, t, d], k) => [v, t, d, [Smartphone, Square, Monitor][k]]).map(([v, t, d, Icon]) => (
               <button key={v} type="button" className={`card ${resolution === v ? 'selected' : ''}`} onClick={() => setResolution(v)}
                 style={{ cursor: 'pointer', textAlign: 'left', borderColor: resolution === v ? 'var(--accent)' : undefined, padding: 14 }}>
                 <Icon size={20} color={resolution === v ? '#8b5cf6' : '#9a9ab0'} />

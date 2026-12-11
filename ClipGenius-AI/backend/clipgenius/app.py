@@ -8,7 +8,9 @@ from __future__ import annotations
 import io
 import logging
 import os
+import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -166,11 +168,21 @@ def templates():
     return captions.template_list()
 
 
+@app.get("/api/fonts")
+def fonts():
+    return captions.font_list()
+
+
 @app.get("/api/templates/{tid}/preview.png")
-def template_preview(tid: str):
+def template_preview(tid: str, style: str | None = None, text: str | None = None):
     if tid not in captions.TEMPLATES:
         _err(404, "Unknown template")
-    img = captions.render_sample(tid, 720, 1280)
+    try:
+        st = captions.validate_style(json.loads(style)) if style else None
+    except (ValueError, json.JSONDecodeError) as e:
+        _err(400, str(e))
+    st = {k: v for k, v in (st or {}).items() if k != "y"}
+    img = captions.render_sample(tid, 720, 1280, st, (text or "Go viral")[:60])
     box = img.getbbox()
     if box:  # crop to the text, with a margin, so the thumbnail shows the whole caption
         pad = 14
@@ -180,7 +192,8 @@ def template_preview(tid: str):
     bg.alpha_composite(img)
     buf = io.BytesIO()
     bg.convert("RGB").save(buf, "PNG")
-    return Response(buf.getvalue(), media_type="image/png", headers={"Cache-Control": "max-age=3600"})
+    return Response(buf.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-cache" if style or text else "max-age=3600"})
 
 
 # ---------------------------------------------------------------- jobs
@@ -235,12 +248,29 @@ def list_projects():
     return out
 
 
+MIN_FREE = 500 * 1024 * 1024
+
+
+def _check_space(folder: Path, need: int = 0, what: str = "this"):
+    try:
+        free = shutil.disk_usage(folder).free
+    except OSError:
+        return
+    if free < need + MIN_FREE:
+        _err(507, f"Not enough disk space for {what}: {free // (1024 * 1024)} MB free. Free up space and try again.")
+
+
 @app.post("/api/projects/upload")
 async def upload(request: Request, filename: str, analyze: bool = True):
     """Stream the request body straight to disk (no buffering of the whole file)."""
     ext = Path(filename).suffix.lower()
     if ext not in VIDEO_EXTS:
         _err(400, f"Unsupported file type '{ext}'. Supported: {', '.join(sorted(VIDEO_EXTS))}")
+    try:
+        expected = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        expected = 0
+    _check_space(config.PROJECTS_DIR, expected, "this upload")
     project = store.create_project(_name_from(filename), {"path": None, "original_name": filename,
                                                           "imported_by": "upload"})
     dst = store.project_dir(project["id"]) / f"source{ext}"
@@ -251,6 +281,10 @@ async def upload(request: Request, filename: str, analyze: bool = True):
             async for chunk in request.stream():
                 f.write(chunk)
                 size += len(chunk)
+    except OSError as e:
+        tmp.unlink(missing_ok=True)
+        store.delete_project(project["id"])
+        _err(507 if getattr(e, "errno", 0) == 28 else 500, f"Could not save the upload: {e.strerror or e}")
     except Exception:
         tmp.unlink(missing_ok=True)
         store.delete_project(project["id"])
@@ -346,11 +380,49 @@ def get_transcript(pid: str):
 
 @app.patch("/api/projects/{pid}/transcript")
 async def edit_transcript(pid: str, request: Request):
-    """Correct caption words: body {"edits": {"<word index>": "new text"}}."""
+    """Correct caption words.
+
+    Body {"edits": {"<word index>": "new text"}} fixes single words.
+    Body {"phrase": {"indices": [i, j, ...], "text": "new phrase"}} rewrites a whole caption
+    phrase: new words are spread over the original timing (extra words share the last slot,
+    missing ones are removed).
+    """
     _project_or_404(pid)
-    edits = (await request.json()).get("edits", {})
+    body = await request.json()
+    edits = body.get("edits", {})
     tr = store.load_transcript(pid)
     words = tr.get("words", [])
+    phrase = body.get("phrase")
+    if phrase:
+        idx = sorted(int(i) for i in phrase.get("indices", []))
+        if not idx or idx != list(range(idx[0], idx[-1] + 1)) or idx[0] < 0 or idx[-1] >= len(words):
+            _err(400, "Phrase indices must be a consecutive range of existing words")
+        if any(words[i].get("event") for i in idx):
+            _err(400, "Phrase contains a sound event")
+        toks = str(phrase.get("text", "")).split()
+        if not toks:
+            _err(400, "A caption phrase cannot be empty")
+        s0, e0 = words[idx[0]]["s"], words[idx[-1]]["e"]
+        n = len(toks)
+        new = []
+        if n <= len(idx):  # reuse original timings word by word
+            for k, t in enumerate(toks):
+                w = dict(words[idx[k]])
+                w["w"] = t[:60]
+                if k == n - 1:
+                    w["e"] = e0
+                new.append(w)
+        else:  # more words than before: share the phrase duration proportionally to length
+            total = sum(len(t) for t in toks)
+            t = s0
+            for tok in toks:
+                d = (e0 - s0) * len(tok) / total
+                new.append({"w": tok[:60], "s": round(t, 3), "e": round(t + d, 3)})
+                t += d
+        words[idx[0]: idx[-1] + 1] = new
+        tr["words"] = words
+        store.save_transcript(pid, tr)
+        return {"ok": True, "words": len(new)}
     for k, v in edits.items():
         i = int(k)
         if not 0 <= i < len(words):
@@ -361,6 +433,42 @@ async def edit_transcript(pid: str, request: Request):
         words[i]["w"] = text[:60]
     store.save_transcript(pid, tr)
     return {"ok": True, "edited": len(edits)}
+
+
+@app.post("/api/projects/{pid}/captions/regenerate")
+async def regenerate_captions(pid: str, request: Request):
+    """Re-transcribe the video (optionally with another model/language). Clip ranges are kept;
+    manual word edits are replaced by the new transcript."""
+    p = _project_or_404(pid)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    model = body.get("model") or None
+    language = body.get("language") or None
+    if model and model not in config.WHISPER_MODELS:
+        _err(400, "Unknown speech model")
+    if language and not re.fullmatch(r"auto|[a-z]{2,3}", language):
+        _err(400, "Invalid language code")
+    active = [j for j in jobs.active_for(project_id=pid) if j["kind"] in ("analyze", "captions", "regenerate")]
+    if active:
+        _err(409, "This project is busy. Wait for the current task to finish.")
+    if not p["source"].get("has_audio", True):
+        _err(400, "This video has no audio track.")
+    return jobs.submit("captions", "Regenerate captions", lambda ctx: pipeline.retranscribe(ctx, pid, model, language),
+                       project_id=pid)
+
+
+@app.get("/api/projects/{pid}/clips/{cid}/caption-pages")
+def caption_pages(pid: str, cid: str):
+    """Phrase grouping + keyword marks on the clip's timeline, exactly as the export will show them."""
+    p = _project_or_404(pid)
+    clip = _clip_or_404(p, cid)
+    words = [{**w, "i": i} for i, w in enumerate(store.load_transcript(pid).get("words", []))
+             if not w.get("event") and w["e"] > clip["start"] and w["s"] < clip["end"]]
+    pages = captions.caption_pages(words, clip.get("caption_template") or "bold_pop", clip.get("caption_style"))
+    return [[{"w": w["w"], "s": w["s"], "e": w["e"], "key": w.get("key", False), "i": w["i"]} for w in pg]
+            for pg in pages]
 
 
 @app.get("/api/projects/{pid}/analysis")
@@ -392,7 +500,7 @@ def project_thumb(pid: str, name: str):
 # ---------------------------------------------------------------- clips
 
 CLIP_FIELDS = {"title", "start", "end", "captions", "caption_template", "caption_position", "remove_silence",
-               "crop_mode", "manual_x", "music"}
+               "crop_mode", "manual_x", "music", "caption_style", "cut_style", "normalize_audio"}
 
 
 @app.post("/api/projects/{pid}/clips")
@@ -439,6 +547,17 @@ async def patch_clip(pid: str, cid: str, request: Request):
             _err(400, "Unknown caption template")
         if k == "caption_position" and v not in ("upper", "middle", "lower"):
             _err(400, "Invalid caption position")
+        if k == "caption_style":
+            try:
+                v = captions.validate_style(v)
+            except ValueError as e:
+                _err(400, str(e))
+        if k == "cut_style" and v not in ("jump", "zoom"):
+            _err(400, "Invalid cut style")
+        if k == "normalize_audio" and v is not None and not isinstance(v, bool):
+            _err(400, "normalize_audio must be true, false or null")
+        if k == "title":
+            v = str(v).strip()[:120] or "Clip"
         if k == "music" and v:
             if not Path(v.get("path", "")).is_file():
                 _err(400, "Music file not found")
@@ -453,6 +572,10 @@ async def patch_clip(pid: str, cid: str, request: Request):
     if clip["end"] - clip["start"] > 600:
         _err(400, "Clips are limited to 10 minutes")
     words = store.load_transcript(pid).get("words", [])
+    if (clip["start"], clip["end"]) != old_range and body.get("snap", True):
+        # never start or end a clip in the middle of a word
+        from . import highlights
+        clip["start"], clip["end"] = highlights.snap_to_words(words, clip["start"], clip["end"], dur)
     clip["text"] = " ".join(w["w"] for w in words if clip["start"] <= w["s"] < clip["end"] and not w.get("event"))
     store.save_project(p)
     job = None
@@ -492,10 +615,17 @@ def _preview_path(pid: str, cid: str) -> Path:
 
 
 @app.post("/api/projects/{pid}/clips/{cid}/preview")
-def preview_clip(pid: str, cid: str):
+async def preview_clip(pid: str, cid: str, request: Request):
     p = _project_or_404(pid)
     _clip_or_404(p, cid)
     out = _preview_path(pid, cid)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    resolution = (body or {}).get("resolution")
+    if resolution and resolution not in config.RESOLUTIONS:
+        _err(400, "Unsupported resolution")
 
     def run(ctx: JobContext):
         proj = store.get_project(pid)
@@ -504,7 +634,7 @@ def preview_clip(pid: str, cid: str):
             from .jobs import JobError
             raise JobError("Clip not found")
         settings = config.load_settings()
-        res = "540x960" if settings["export_resolution"] == "1080x1920" else "960x540"
+        res = config.PREVIEW_RES[resolution or settings["export_resolution"]]
         return render.render_clip(ctx, proj, clip, settings, out, res, "draft")
 
     return jobs.submit("preview", "Render preview", run, project_id=pid, clip_id=cid)
@@ -531,7 +661,7 @@ async def export(request: Request):
     resolution = body.get("resolution") or settings["export_resolution"]
     quality = body.get("quality") or settings["export_quality"]
     export_dir = body.get("export_dir") or settings["export_dir"]
-    if resolution not in ("1080x1920", "1920x1080"):
+    if resolution not in config.RESOLUTIONS:
         _err(400, "Unsupported resolution")
     if quality not in ("draft", "standard", "high"):
         _err(400, "Unsupported quality")
@@ -539,6 +669,9 @@ async def export(request: Request):
         _err(400, "Export folder must be an absolute path")
     for cid in ids:
         _clip_or_404(p, cid)
+    folder = Path(export_dir).expanduser()
+    probe_dir = folder if folder.exists() else next((q for q in folder.parents if q.exists()), Path.home())
+    _check_space(probe_dir, 0, "exporting")
     out = []
     for cid in ids:
         def run(ctx: JobContext, cid=cid):
@@ -559,6 +692,18 @@ def history():
     for h in hist:
         h["exists"] = Path(h["path"]).exists()
     return hist
+
+
+@app.get("/api/history/{hid}/download")
+def download_export(hid: str):
+    """Download an exported MP4 through the browser (in addition to the export folder)."""
+    entry = next((h for h in store.load_history() if h.get("id") == hid), None)
+    if not entry:
+        _err(404, "Export not found")
+    path = Path(entry["path"])
+    if not path.is_file():
+        _err(404, "The exported file was moved or deleted.")
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
 
 
 @app.delete("/api/history")

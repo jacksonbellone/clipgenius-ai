@@ -56,7 +56,7 @@ export default function SettingsPage() {
           </div>
           <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', marginTop: 14 }}>
             <div className="field"><label>Default format</label>
-              <Seg value={s.export_resolution} onChange={(v) => set({ export_resolution: v })} options={[['1080x1920', '1080×1920 (9:16)'], ['1920x1080', '1920×1080 (16:9)']]} /></div>
+              <Seg value={s.export_resolution} onChange={(v) => set({ export_resolution: v })} options={[['1080x1920', '9:16'], ['1080x1080', '1:1'], ['1920x1080', '16:9']]} /></div>
             <div className="field"><label>Default quality</label>
               <Seg value={s.export_quality} onChange={(v) => set({ export_quality: v })} options={[['draft', 'Draft'], ['standard', 'Standard'], ['high', 'High']]} /></div>
             <div className="field"><label>Video encoder</label>
@@ -82,6 +82,8 @@ export default function SettingsPage() {
           <div className="grid" style={{ gridTemplateColumns: '1fr 1fr', gap: '0 24px', marginTop: 8 }}>
             <Toggle label="Remove silences by default" checked={s.remove_silence} onChange={(v) => set({ remove_silence: v })} />
             <Toggle label="Face tracking by default" checked={s.face_tracking} onChange={(v) => set({ face_tracking: v })} />
+            <Toggle label="Even out loudness" hint="Normalises speech to -16 LUFS so every clip sounds equally loud" checked={s.normalize_audio ?? true} onChange={(v) => set({ normalize_audio: v })} />
+            <Toggle label="Zoom cuts by default" hint="Subtle punch-in on alternate segments after silence cuts" checked={s.cut_style === 'zoom'} onChange={(v) => set({ cut_style: v ? 'zoom' : 'jump' })} />
           </div>
         </div>
 

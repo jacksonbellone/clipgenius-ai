@@ -149,7 +149,12 @@ def test_audio_only_fallback_when_no_speech():
 def test_paginate_respects_size_and_sentence_breaks():
     words = _words("one two three four. five six")
     pages = captions.paginate(words, 3)
-    assert [[w["w"] for w in p] for p in pages] == [["one", "two", "three"], ["four."], ["five", "six"]]
+    # a short one-word sentence ending stays with its phrase instead of flashing up alone
+    assert [[w["w"] for w in p] for p in pages] == [["one", "two", "three", "four."], ["five", "six"]]
+    long_tail = captions.paginate(_words("one two three fourteenth. five"), 3)
+    assert [[w["w"] for w in p] for p in long_tail] == [["one", "two", "three"], ["fourteenth."], ["five"]]
+    commas = captions.paginate(_words("well, honestly, this is it"), 4)
+    assert [[w["w"] for w in p] for p in commas] == [["well,", "honestly,"], ["this", "is", "it"]]
 
 
 @pytest.mark.parametrize("tpl", list(captions.TEMPLATES))
